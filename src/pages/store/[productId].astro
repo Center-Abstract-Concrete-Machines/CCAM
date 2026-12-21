@@ -7,7 +7,9 @@ import AddToCartButton from '@components/Store/AddToCartButton.svelte';
 import Stripe from 'stripe';
 import { getCollection, render } from 'astro:content';
 import { getStripeServerClient } from '@utils/stripeServer';
+import { cacheShort } from '@utils/cdnCache';
 
+cacheShort(Astro.response.headers);
 const stripe = getStripeServerClient();
 const { productId: routeParam } = Astro.params;
 

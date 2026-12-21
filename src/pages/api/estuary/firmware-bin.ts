@@ -1,6 +1,7 @@
 export const prerender = false;
 
 import type { APIRoute } from 'astro';
+import { cacheImmutable } from '@utils/cdnCache';
 
 // GitHub release downloads don't send CORS headers, so the browser can't fetch
 // firmware binaries directly. This proxies them server-side. Only URLs from the
@@ -24,13 +25,10 @@ export const GET: APIRoute = async ({ url }) => {
         if (body.byteLength > MAX_BYTES) {
             return new Response('Firmware too large', { status: 502 });
         }
-        return new Response(body, {
-            status: 200,
-            headers: {
-                'Content-Type': 'application/octet-stream',
-                'Cache-Control': 'public, max-age=300',
-            },
-        });
+        // Release file names are versioned (ccam-<hw>-<fw>-vX.Y.Z.bin), so a URL never changes content.
+        const headers = new Headers({ 'Content-Type': 'application/octet-stream' });
+        cacheImmutable(headers);
+        return new Response(body, { status: 200, headers });
     } catch (e: any) {
         return new Response(`Proxy error: ${e?.message ?? e}`, { status: 502 });
     }

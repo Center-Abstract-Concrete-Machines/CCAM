@@ -5,7 +5,9 @@ import Base from 'src/layouts/Base.astro';
 import Stripe from 'stripe';
 import { getCollection, getEntry, render } from 'astro:content';
 import { getStripeServerClient } from '@utils/stripeServer';
+import { cacheShort } from '@utils/cdnCache';
 
+cacheShort(Astro.response.headers);
 const stripe = getStripeServerClient();
 const { workshopId } = Astro.params;
 

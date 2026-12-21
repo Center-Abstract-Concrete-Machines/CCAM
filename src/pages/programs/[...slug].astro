@@ -1,6 +1,6 @@
 ---
-export const prerender = false;
-
+// Built at deploy time: program content lives in the repo, so there is nothing to
+// render per request (rendering per request cost function compute on every crawl).
 import ProgramLayout from '../../layouts/ProgramLayout.astro';
 import { getCollection, render } from 'astro:content';
 import { YouTube } from 'astro-embed';
@@ -8,11 +8,12 @@ import ContentRenderError from '@components/ContentRenderError.astro';
 import LinkButton from '@components/LinkButton.astro';
 import { Image } from 'astro:assets';
 
-const { slug } = Astro.params;
-const programs = await getCollection('programs');
-const program = programs.find((p) => p.id === slug);
+export async function getStaticPaths() {
+    const programs = await getCollection('programs');
+    return programs.map((program) => ({ params: { slug: program.id }, props: { program } }));
+}
 
-if (!program) return new Response('Not found', { status: 404 });
+const { program } = Astro.props;
 
 let renderResult: Awaited<ReturnType<typeof render>> | undefined;
 let contentError: unknown;

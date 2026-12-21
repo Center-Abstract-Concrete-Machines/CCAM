@@ -41,8 +41,14 @@
 
     const DAISY_VID = 0x0483;
     const DAISY_PID = 0xDF11;
-    const TRANSFER_SIZE = 2048;
-    const FLASH_START_ADDRESS = 0x90040000; // Daisy QSPI bootloader address
+    // Fallback only: the real chunk size comes from the device's DFU functional descriptor
+    // (wTransferSize). Sending chunks larger than that can hang the transfer forever.
+    const DEFAULT_TRANSFER_SIZE = 1024;
+    let transferSize = DEFAULT_TRANSFER_SIZE;
+    // Internal flash. The CCAM-Earth-CPP release firmwares are built with APP_TYPE = BOOT_NONE,
+    // so they are flashed through the STM32 system bootloader (hold BOOT, tap RESET), not the
+    // Daisy QSPI bootloader at 0x90040000. If that build type changes, change this too.
+    const FLASH_START_ADDRESS = 0x08000000;
 
     // --- Derived ---
     let availableFirmware = $derived(firmwareByHardware[selectedHardware] ?? []);
@@ -83,10 +89,13 @@
     async function connectDevice() {
         status = 'connecting';
         statusMessage = 'Waiting for device selection…';
+        let usbDevice: USBDevice | null = null;
         try {
-            const usbDevice = await navigator.usb.requestDevice({
+            usbDevice = await navigator.usb.requestDevice({
                 filters: [{ vendorId: DAISY_VID, productId: DAISY_PID }],
             });
+            console.debug('[flasher] selected', usbDevice.productName, usbDevice.manufacturerName,
+                'opened:', usbDevice.opened);
 
             const interfaces = DFU.findDeviceDfuInterfaces(usbDevice);
             if (interfaces.length === 0) {
@@ -97,8 +106,10 @@
             // DFUse needs those names to parse the memory map, so read them manually.
             await fixInterfaceNames(usbDevice, interfaces);
 
-            // Pick the alt setting whose memory map covers the QSPI target address
-            // (the Daisy bootloader exposes several; interfaces[0] is not guaranteed).
+            console.debug('[flasher] DFU interfaces', interfaces.map((i: any) => i.name));
+
+            // Pick the alt setting whose memory map covers the target address
+            // (the bootloader exposes several, e.g. option bytes; interfaces[0] is not guaranteed).
             const target = interfaces.find((intf: any) => {
                 try {
                     const map = DFUse.parseMemoryDescriptor(intf.name ?? '');
@@ -108,7 +119,7 @@
                 }
             });
             if (!target) {
-                throw new Error('Could not find a DFU interface for QSPI flash. Make sure the Daisy bootloader (not the STM32 system bootloader) is running.');
+                throw new Error('Could not find a DFU interface for internal flash. Put the device in bootloader mode: hold BOOT, tap RESET, then release BOOT.');
             }
 
             device = new DFUse.Device(usbDevice, target);
@@ -118,17 +129,32 @@
             // (webdfu has no reset(); abortToIdle() is the equivalent.)
             await device.abortToIdle();
 
+            transferSize = await readTransferSize(device);
+            console.debug('[flasher] wTransferSize', transferSize);
+
             status = 'connected';
             statusMessage = 'Device connected. Ready to flash.';
         } catch (e: any) {
-            if (e?.name !== 'NotFoundError') {
-                status = 'error';
-                statusMessage = e?.message ?? String(e) ?? 'Failed to connect.';
-            } else {
+            console.error('[flasher] connect failed', e?.name, e);
+            if (e?.name === 'NotFoundError') {
                 status = 'idle';
                 statusMessage = '';
+            } else if (e?.name === 'SecurityError' || /access denied/i.test(e?.message ?? '')) {
+                status = 'error';
+                statusMessage =
+                    'The browser could not open the device (Access denied). Close any other tab or program using it ' +
+                    '(another flasher tab, STM32CubeProgrammer, dfu-util), then unplug and replug it. On Windows, the ' +
+                    '"DFU in FS Mode" device must use the WinUSB driver: install it with Zadig, then try again.';
+            } else {
+                status = 'error';
+                statusMessage = e?.message ?? String(e) ?? 'Failed to connect.';
             }
             await closeDevice();
+            // A failure before DFUse.Device was created (e.g. in fixInterfaceNames) leaves the raw
+            // handle open, which blocks later attempts from this or any other tab.
+            if (usbDevice?.opened) {
+                try { await usbDevice.close(); } catch {}
+            }
         }
     }
 
@@ -149,6 +175,19 @@
                 intf.name = mapping[conf]?.[num]?.[alt] ?? null;
             }
         }
+    }
+
+    async function readTransferSize(d: DFUse.Device): Promise<number> {
+        try {
+            const raw = await d.readConfigurationDescriptor(0);
+            const config = DFU.parseConfigurationDescriptor(raw);
+            const func = config.descriptors.find((desc: any) => desc.bDescriptorType === 0x21);
+            const size = func?.wTransferSize;
+            if (size && size > 0) return size;
+        } catch (e) {
+            console.warn('[flasher] could not read wTransferSize, using default', e);
+        }
+        return DEFAULT_TRANSFER_SIZE;
     }
 
     async function closeDevice() {
@@ -177,14 +216,29 @@
                     progress = Math.round((bytesSent / bytesTotal) * 100);
                 }
             };
-            device.logInfo = (msg: string) => { statusMessage = msg; };
+            // After "Manifesting", the bootloader jumps to the new firmware and drops off USB, so
+            // webdfu's last status request always fails. That is expected, not an error.
+            let manifesting = false;
+            device.logInfo = (msg: string) => {
+                if (msg.startsWith('Copying data')) status = 'flashing';
+                if (msg.startsWith('Manifesting')) manifesting = true;
+                statusMessage = msg;
+            };
             device.logWarning = (msg: string) => { statusMessage = msg; };
-            device.logError = (msg: string) => { statusMessage = msg; };
+            device.logError = (msg: any) => {
+                if (manifesting) {
+                    console.debug('[flasher] device left DFU mode after manifestation (expected):', msg);
+                    return;
+                }
+                statusMessage = String(msg);
+            };
 
             status = 'erasing';
             statusMessage = 'Erasing flash memory…';
 
-            await device.do_download(TRANSFER_SIZE, data, true);
+            console.debug('[flasher] writing', data.byteLength, 'bytes at 0x' + FLASH_START_ADDRESS.toString(16),
+                'in', transferSize, 'byte chunks');
+            await device.do_download(transferSize, data, true);
 
             status = 'done';
             statusMessage = 'Firmware flashed successfully! Unplug and replug your device.';
